@@ -224,6 +224,10 @@ func (server *Server) ServeCodec(codec ServerCodec) {
 	defer cancel()
 	pending := svc.NewPending(ctx)
 	wg := new(sync.WaitGroup)
+	// calls run on goroutines kept for the connection, whose stacks are already grown
+	idle := make(chan chan func(), 256)
+	done := make(chan struct{})
+	defer close(done)
 	for {
 		service, mtype, req, argv, replyv, keepReading, err := server.readRequest(codec)
 		if err != nil {
@@ -241,12 +245,38 @@ func (server *Server) ServeCodec(codec ServerCodec) {
 			continue
 		}
 		wg.Add(1)
-		go service.call(server.basicServer, sending, pending, wg, mtype, req, argv, replyv, codec)
+		call := func() { service.call(server.basicServer, sending, pending, wg, mtype, req, argv, replyv, codec) }
+		select {
+		case w := <-idle:
+			w <- call
+		default:
+			w := make(chan func(), 1)
+			w <- call
+			go serveCalls(w, idle, done)
+		}
 	}
 	// We've seen that there are no more requests.
 	// Wait for responses to be sent before closing codec.
 	wg.Wait()
 	codec.Close()
+}
+
+// serveCalls runs the calls sent on w, offering itself in idle after each; it ends when idle is full or the
+// connection is done.
+func serveCalls(w chan func(), idle chan chan func(), done <-chan struct{}) {
+	for {
+		select {
+		case call := <-w:
+			call()
+		case <-done:
+			return
+		}
+		select {
+		case idle <- w:
+		default:
+			return
+		}
+	}
 }
 
 // ServeRequest is like ServeCodec but synchronously serves a single request.
